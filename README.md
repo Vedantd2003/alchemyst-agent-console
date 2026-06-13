@@ -1,36 +1,121 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Alchemyst Agent Console
 
-## Getting Started
+A Next.js 14+ (App Router) console for a streaming AI agent over WebSockets.
+It renders token-by-token responses, freezes the transcript cleanly around
+mid-stream tool calls, shows a live trace timeline of every protocol message,
+and inspects agent context snapshots with a diff view - all while surviving
+dropped connections, out-of-order/duplicate messages, and 500KB context
+payloads.
 
-First, run the development server:
+## Architecture summary
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+The WebSocket connection is driven by an explicit finite state machine
+(`src/lib/websocket/state-machine.ts`, a pure reducer) fed by a min-heap
+`SeqBuffer` (`src/lib/websocket/seq-buffer.ts`) that reorders, deduplicates,
+and gap-buffers incoming messages before they ever reach application state.
+`WSClient` (`src/lib/websocket/client.ts`) owns the raw socket, answers
+`PING`/`TOOL_CALL` immediately (ahead of seq ordering, to meet the 3s/2s
+deadlines), and on reconnect sends `RESUME { last_seq }` as the very first
+message using the highest **acked** (store-applied) seq, not just the highest
+received. Four Zustand stores (connection, stream, trace, context) hold all
+application state; React components subscribe to thin slices so 30+
+tokens/sec don't cause full-tree re-renders.
+
+## State machine
+
+```
+                         CONNECT
+   DISCONNECTED ───────────────────────▶ CONNECTING
+        ▲                                     │
+        │ DISCONNECT (any state)              │ CONNECTED
+        │                                      ▼
+        │                               ┌─────────────┐
+        │                  ┌───────────▶│  CONNECTED  │◀───────────────┐
+        │                  │ STREAM_END │             │                │
+        │                  │            └──────┬──────┘                │
+        │                  │                   │ TOKEN                  │
+        │                  │                   ▼                        │
+        │                  │            ┌─────────────┐                 │
+        │                  │            │  STREAMING  │                 │
+        │                  │            └──────┬──────┘                 │
+        │                  │     TOOL_CALL      │ TOKEN (self-loop)      │
+        │                  │                    ▼                        │
+        │                  │           ┌──────────────────┐              │
+        │                  └───────────│ TOOL_CALL_PENDING │             │
+        │                    TOOL_RESULT└──────────────────┘             │
+        │                                                                │
+        │   DROP (from CONNECTED / STREAMING / TOOL_CALL_PENDING /       │
+        │         CONNECTING / RESUMING)                                 │
+        │                  │                                             │
+        │                  ▼                                             │
+        │           ┌──────────────┐   RECONNECT_SUCCESS  ┌──────────┐   │
+        │           │ RECONNECTING │─────────────────────▶│ RESUMING │───┘
+        │           └──────┬───────┘                      └────┬─────┘
+        │                  │ DROP (attempt+1, backoff)          │ RESUMED
+        │                  └─────────────────┐                  │
+        │                                     ▼                  │
+        └─────────────────────────────────────────────────────────
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Backoff schedule while `RECONNECTING`: `500ms, 1s, 2s, 4s, 8s`, capped at
+`10s` (`backoffDelay()` in `client.ts`). On socket open while
+`RECONNECTING`, the client sends `RESUME { last_seq: seqBuffer.getLastProcessed() }`
+**before** anything else, then moves `RESUMING -> CONNECTED` (or directly to
+`STREAMING`/`TOOL_CALL_PENDING` if replayed events arrive first).
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+## Running locally
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+Requires Node 18+.
 
-## Learn More
+### 1. Agent server (mock backend)
 
-To learn more about Next.js, take a look at the following resources:
+```bash
+cd agent-server
+npm install
+npm start            # normal mode, ws://localhost:4747/ws
+# or
+npm run chaos        # chaos mode: drops, reordering, dup seq, corrupt PINGs, 500KB snapshots
+```
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+`GET http://localhost:4747/log` returns a rolling log of heartbeat/tool-ack
+timing for verifying the 3s/2s deadlines.
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+### 2. Next.js app
 
-## Deploy on Vercel
+```bash
+npm install
+cp .env.example .env.local   # OPENROUTER_API_KEY optional
+npm run dev                  # http://localhost:3000
+```
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+### 3. Tests
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+```bash
+npm test
+```
+
+## Build & run (production)
+
+```bash
+npm install
+npm run build
+npm run start
+```
+
+## Screenshots
+
+> _Add screenshots here:_
+
+- `docs/screenshot-stream-tool-call.png` - streamed response with a mid-
+  stream tool call (frozen text + tool card + live tail)
+- `docs/screenshot-trace-timeline.png` - trace timeline with batched token
+  rows and a linked TOOL_CALL/TOOL_RESULT pair
+- `docs/screenshot-context-diff.png` - context inspector showing a diff
+  between two snapshots
+
+## Project layout
+
+See `alchemyst_claude_code_prompt.md` for the full spec this implements, and
+`DECISIONS.md` for the architectural Q&A (seq buffer complexity, layout-shift
+prevention, reconnect semantics, scaling to 50 streams / 50k tokens, and the
+TOOL_ACK race condition).

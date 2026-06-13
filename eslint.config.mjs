@@ -12,6 +12,8 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    // Standalone CommonJS Node server, not part of the Next.js app.
+    "agent-server/**",
   ]),
 ]);
 

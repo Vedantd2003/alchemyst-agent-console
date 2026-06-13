@@ -1,0 +1,14 @@
+{
+  "name": "agent-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Mock AI agent WebSocket server implementing the Alchemyst Agent Console protocol",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "chaos": "CHAOS=1 node server.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
