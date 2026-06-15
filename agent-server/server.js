@@ -13,8 +13,85 @@ const { WebSocketServer, WebSocket } = require('ws');
 const PORT = process.env.PORT || 4747;
 const CHAOS = process.env.CHAOS === '1' || process.argv.includes('--mode') && process.argv[process.argv.indexOf('--mode') + 1] === 'chaos';
 
+const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY;
+const OPENROUTER_MODEL = process.env.OPENROUTER_MODEL || 'nvidia/nemotron-nano-9b-v2:free';
+const OPENROUTER_BASE = 'https://openrouter.ai/api/v1';
+
 const RESPONSE_TEXT =
   "Sure, let me look into that for you. I'll check the current weather and then summarize what I find so you have a clear picture of conditions right now and over the next few hours.";
+
+const WEATHER_RE = /\b(weather|temperature|forecast|rain|sunny|climate|humid|degrees?)\b/i;
+
+// Streams response text. Uses OpenRouter when configured, falling back to the
+// canned RESPONSE_TEXT (split into word-sized chunks) otherwise or on error.
+async function* streamLLM(userContent) {
+  if (!OPENROUTER_API_KEY) {
+    for (const w of RESPONSE_TEXT.split(' ')) yield w + ' ';
+    return;
+  }
+
+  let res;
+  try {
+    res = await fetch(`${OPENROUTER_BASE}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${OPENROUTER_API_KEY}`,
+        'Content-Type': 'application/json',
+        'HTTP-Referer': 'https://alchemyst-agent-console.onrender.com',
+        'X-Title': 'Alchemyst Agent Console',
+      },
+      body: JSON.stringify({
+        model: OPENROUTER_MODEL,
+        stream: true,
+        messages: [
+          {
+            role: 'system',
+            content:
+              'You are a helpful AI agent inside a streaming console demo. Reply concisely (2-4 sentences), in plain text without markdown.',
+          },
+          { role: 'user', content: userContent || 'Hello!' },
+        ],
+      }),
+    });
+  } catch {
+    for (const w of RESPONSE_TEXT.split(' ')) yield w + ' ';
+    return;
+  }
+
+  if (!res.ok || !res.body) {
+    for (const w of RESPONSE_TEXT.split(' ')) yield w + ' ';
+    return;
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split('\n');
+    buffer = lines.pop() ?? '';
+
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('data:')) continue;
+
+      const data = trimmed.slice('data:'.length).trim();
+      if (data === '[DONE]') return;
+
+      try {
+        const json = JSON.parse(data);
+        const delta = json?.choices?.[0]?.delta?.content;
+        if (typeof delta === 'string' && delta.length > 0) yield delta;
+      } catch {
+        // ignore malformed SSE chunk
+      }
+    }
+  }
+}
 
 const log = [];
 function pushLog(entry) {
@@ -138,15 +215,19 @@ wss.on('connection', (ws) => {
 
   async function streamResponse(content) {
     const streamId = `stream-${Date.now()}`;
-    const words = RESPONSE_TEXT.split(' ');
+    const wantsWeather = WEATHER_RE.test(content);
+    let toolFired = false;
+    let chunkCount = 0;
 
     sendContextSnapshot(false);
 
-    for (let i = 0; i < words.length; i++) {
+    for await (const chunk of streamLLM(content)) {
       if (conn.closed) return;
 
-      // Mid-stream tool call.
-      if (i === Math.floor(words.length / 3)) {
+      // Mid-stream tool call demo - only when the prompt is weather-related,
+      // so the agent's tool use matches what it's actually talking about.
+      if (wantsWeather && !toolFired && chunkCount >= 2) {
+        toolFired = true;
         const callId = `call-${Date.now()}`;
         const toolSeq = nextSeq();
         deliver({
@@ -181,8 +262,9 @@ wss.on('connection', (ws) => {
       }
 
       const tokenSeq = nextSeq();
-      deliver({ type: 'TOKEN', seq: tokenSeq, text: words[i] + ' ', stream_id: streamId });
-      await delay(60);
+      deliver({ type: 'TOKEN', seq: tokenSeq, text: chunk, stream_id: streamId });
+      chunkCount++;
+      await delay(OPENROUTER_API_KEY ? 15 : 60);
     }
 
     const endSeq = nextSeq();

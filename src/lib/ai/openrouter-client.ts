@@ -1,7 +1,7 @@
 import { parseJson } from '@/types/escape-hatch';
 
 const OPENROUTER_BASE = 'https://openrouter.ai/api/v1';
-const MODEL = 'anthropic/claude-3.5-sonnet';
+const MODEL = process.env.OPENROUTER_MODEL || 'nvidia/nemotron-nano-9b-v2:free';
 
 export function isAiEnabled(): boolean {
   return !!process.env.OPENROUTER_API_KEY;
